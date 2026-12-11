@@ -1,7 +1,8 @@
 # Buckthorn: spec
 
-Status: 0.1, a preview. Written before the code: where they differ, the README
-and `docs/rules.md` describe what ships.
+Status: written for 0.1 (a preview), before the code. Where this differs
+from what ships, the README and `docs/rules.md` describe the current
+release.
 
 ## The one-line version
 
@@ -142,7 +143,8 @@ buckthorn diff requests==2.32.3 requests==2.32.4
 ```
 
 Also: a pre-commit hook, a GitHub Action that runs `buckthorn check` on
-lockfile changes, and an MCP server (`buckthorn mcp`).
+lockfile changes, and an MCP server (`buckthorn mcp`). Commands added since
+(`hf`, `guard`, `init`, `hook`, `osv`) are in the README.
 
 Exit codes follow Hayward: 0 clean, 1 flagged, 2 error, and `not_verified`
 treated as flagged unless the caller opts out.
@@ -160,7 +162,11 @@ treated as flagged unless the caller opts out.
   API (pypi.org), only to find which file a pinned hash belongs to when the
   lockfile gives no URL (requirements.txt, poetry.lock), and to find the
   newest release of an MCP server package a config does not pin. https only;
-  redirects to any other host are refused.
+  redirects to any other host are refused. Decided 2026-12-02: also OSV's
+  public bucket, only when the user runs `buckthorn osv refresh`, for the
+  malicious-package advisories (`MAL-*`) of PyPI and npm. A plain GET of a
+  fixed URL, nothing about the user sent, no redirects. This is a known-malware
+  list, not the known-vulnerability lookup ruled out above.
 
 ## Milestones
 

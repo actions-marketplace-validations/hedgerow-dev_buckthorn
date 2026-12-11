@@ -1,8 +1,10 @@
 """Command line: buckthorn scan <artifacts>, check <lockfile or MCP config>, diff, env <venv>,
-hf <repo>.
+hf <repo>, guard, osv refresh|status.
 
 Exit codes: 0 clean, 1 flagged (or not_verified, unless --allow-not-verified),
-2 a usage or input error.
+2 a usage or input error. guard: 0 allow, 1 block, 2 a usage or input error, 3 warn.
+hook install/uninstall: 0 done or nothing to do, 1 a different entry is there, 2 bad input.
+hook claude: always 0, with its decision on stdout.
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
 
-from buckthorn import hf, lock, mcp_config
+from buckthorn import hf, init, lock, mcp_config, osv
 from buckthorn.env import scan_env
 from buckthorn.findings import COVERAGE_RULE_IDS, Finding, Result, Severity, new_findings
 from buckthorn.scan import CALL_TIME, SCAN_SUFFIXES, scan_artifact, split_artifact_name
@@ -67,9 +69,9 @@ def main(argv: list[str] | None = None) -> int:
         "lockfile",
         type=Path,
         nargs="+",
-        help="requirements.txt with hashes, uv.lock, poetry.lock, packages.lock.json, "
-        "packages.config, or an agent's MCP config (.mcp.json, mcp.json, "
-        "claude_desktop_config.json)",
+        help="requirements.txt with hashes, uv.lock, poetry.lock, package-lock.json, "
+        "npm-shrinkwrap.json, packages.lock.json, packages.config, or an agent's MCP config "
+        "(.mcp.json, mcp.json, claude_desktop_config.json)",
     )
     check.add_argument(
         "--cache-dir",
@@ -82,6 +84,8 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="check every pinned file, not only the one this machine would install",
     )
+    _add_osv_arguments(check)
+    _add_min_age_argument(check)
     _add_report_arguments(check)
     diff = sub.add_parser("diff", help="report only what an upgrade adds")
     diff.add_argument("old", help="the version you have: a wheel or sdist, or name==version")
@@ -97,7 +101,163 @@ def main(argv: list[str] | None = None) -> int:
     hub.add_argument("repo", nargs="+", help="org/name, or org/name@commit to pin it")
     _add_report_arguments(hub)
     sub.add_parser("mcp", help="run a stdio MCP server so a coding agent can check packages")
+    setup = sub.add_parser(
+        "init",
+        help="turn on the GitHub Action (and an existing pre-commit config) for a repo's lockfiles",
+        description="Write .github/workflows/buckthorn.yml to run the Buckthorn Action on each "
+        "lockfile it reads, and add the hook to an existing .pre-commit-config.yaml.",
+        epilog="exit codes: 0 set up or already set up, 1 the workflow file differs from "
+        "what init writes and --force was not given (nothing written), 2 bad input, no "
+        "supported lockfile, or a symlink in the way. An existing pre-commit hook's rev "
+        "is updated in place.",
+    )
+    setup.add_argument(
+        "path", type=Path, nargs="?", default=Path("."), help="the repo root (default: here)"
+    )
+    setup.add_argument("--force", action="store_true", help="replace a workflow that differs")
+    setup.add_argument("--dry-run", action="store_true", help="show the changes, write nothing")
+    setup.add_argument(
+        "--branch", help="default branch for the push trigger (default: origin's HEAD, else main)"
+    )
+    setup.add_argument(
+        "--claude-hook",
+        action="store_true",
+        help="also add the Claude Code hook to .claude/settings.json (as buckthorn hook "
+        "install); then no lockfile is not an error, and the exit code is the worse of the two",
+    )
+    guard = sub.add_parser(
+        "guard",
+        help="allow, warn or block packages, from what scan and check find",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="exit codes:\n"
+        "  0  allow: nothing flagged\n"
+        "  1  block: flagged or not_verified, in block mode (the default)\n"
+        "  2  a usage or input error\n"
+        "  3  warn: flagged or not_verified in warn mode, or not_verified with "
+        "--allow-not-verified\n\n"
+        "Pass a folder as ./dir: a bare name is always a package spec. Put -- before\n"
+        'targets you did not write, so none can become an option: buckthorn guard -- "$spec"',
+    )
+    guard.add_argument(
+        "target",
+        nargs="+",
+        help="a wheel, sdist or ./folder (as scan), a lockfile or MCP config (as check), "
+        "name==version from PyPI, or npm:name@version (or @tag) from the npm registry",
+    )
+    guard.add_argument(
+        "--mode",
+        choices=("block", "warn"),
+        help="what a flagged or not_verified package does (default: $BUCKTHORN_GUARD_MODE, "
+        "else block)",
+    )
+    guard.add_argument(
+        "--allow-not-verified",
+        action="store_true",
+        help="warn, not block, when something could not be fully read. Never allows it",
+    )
+    guard.add_argument(
+        "--allowlist",
+        type=Path,
+        metavar="FILE",
+        help="JSON file of findings you have reviewed and accept, each with a reason",
+    )
+    guard.add_argument(
+        "--write-allowlist",
+        type=Path,
+        metavar="FILE",
+        help="accept every finding of this run: write it to FILE (with any --allowlist "
+        "entries), pinned to its version. Review the file before you commit it",
+    )
+    guard.add_argument(
+        "--resolve-unpinned",
+        action="store_true",
+        help="check a spec without ==version at the newest release on PyPI it allows "
+        "(default: not_verified). A later release could differ",
+    )
+    guard.add_argument(
+        "--max-extra-deps",
+        type=int,
+        metavar="N",
+        help="an input error (JSON: too_many) when extras add more than N dependencies in all",
+    )
+    guard.add_argument("--cache-dir", type=Path, metavar="DIR", help="keep downloads here")
+    _add_osv_arguments(guard)
+    _add_min_age_argument(guard)
+    guard.add_argument("--json", action="store_true", help="print the decision as JSON")
+    guard.add_argument("-f", "--format", choices=("text", "json"), default="text")
+    guard.add_argument("-v", "--verbose", action="store_true", help="say what was checked")
+    hook = sub.add_parser(
+        "hook", help="a Claude Code hook that checks pip and uv installs before they run"
+    )
+    hook_sub = hook.add_subparsers(dest="hook_command", required=True)
+    claude = hook_sub.add_parser(
+        "claude", help="read a PreToolUse event on stdin and answer it (Claude Code runs this)"
+    )
+    claude.add_argument("--mode", choices=("block", "warn"), help="passed to guard")
+    claude.add_argument("--allow-not-verified", action="store_true", help="passed to guard")
+    hook_install = hook_sub.add_parser(
+        "install", help="add the hook to this project's .claude/settings.json"
+    )
+    hook_install.add_argument("--mode", choices=("block", "warn"), help="put --mode in the hook")
+    hook_install.add_argument("--force", action="store_true", help="replace a different entry")
+    hook_uninstall = hook_sub.add_parser("uninstall", help="remove the hook, and nothing else")
+    for p in (hook_install, hook_uninstall):
+        p.add_argument(
+            "--settings",
+            type=Path,
+            metavar="PATH",
+            help="settings file (default: .claude/settings.json in $CLAUDE_PROJECT_DIR, "
+            "else the nearest folder up with a .git, else here)",
+        )
+        p.add_argument("--dry-run", action="store_true", help="show the change, write nothing")
+    snapshot = sub.add_parser(
+        "osv", help="an optional, offline snapshot of OSV's known malicious packages (MAL-*)"
+    )
+    snapshot_sub = snapshot.add_subparsers(dest="osv_command", required=True)
+    refresh = snapshot_sub.add_parser(
+        "refresh",
+        help="download OSV's malicious-package advisories and build the snapshot. "
+        "The only command that reaches OSV; nothing about you or your project is sent",
+    )
+    refresh.add_argument(
+        "--ecosystem",
+        action="append",
+        choices=sorted(osv.ECOSYSTEMS),
+        help="pypi or npm; repeat for both (default: both)",
+    )
+    refresh.add_argument(
+        "--from-file",
+        action="append",
+        default=[],
+        metavar="ECOSYSTEM=PATH",
+        help="build from a local all.zip instead of downloading it, for air-gapped machines",
+    )
+    status = snapshot_sub.add_parser("status", help="say where the snapshot is and how old it is")
+    for each in (refresh, status):
+        each.add_argument(
+            "--dir",
+            type=Path,
+            metavar="DIR",
+            help=f"where the snapshot is (default: ${osv.DIR_ENV}, else your user cache "
+            f"folder). guard and check read ${osv.DIR_ENV}, so set that to move it for good",
+        )
     args = parser.parse_args(argv)
+    if args.command == "guard":
+        return _guard(args)
+    if args.command == "hook":
+        from buckthorn import hook as hook_module  # builds on guard, which builds on this
+
+        return hook_module.command(args)
+    if args.command == "init":
+        return init.run(
+            args.path,
+            force=args.force,
+            dry_run=args.dry_run,
+            branch=args.branch,
+            claude_hook=args.claude_hook,
+        )
+    if args.command == "osv":
+        return _osv(args)
     if args.command == "mcp":
         # The SDK is an optional extra, imported here and nowhere else: every other
         # command must work without it.
@@ -113,11 +273,26 @@ def main(argv: list[str] | None = None) -> int:
     try:
         allow = _load_allowlist(args.allowlist) if args.allowlist else []
         if args.command == "check":
-            results = [
-                result
-                for path in args.lockfile
-                for result in _check_lockfile(path, args.cache_dir, args.all_files)
-            ]
+            with _osv_state(args.osv) as args.osv_state:
+                args.osv_state.require({e for path in args.lockfile for e in lock.ecosystems(path)})
+                hold = _hold(args.min_age)
+                held = _known_malware(args.osv_state, allow, hold)
+                unheld = _known_malware(args.osv_state, allow)
+                results = []
+                for path in args.lockfile:
+                    # npm gives a release's time only in its whole registry document
+                    # (tens of MB for some), so npm lockfile pins are not held.
+                    npm = path.name in lock.NPM_LOCKFILES
+                    if hold and npm:
+                        note = "the release-age hold is not applied to npm lockfiles"
+                        print(_printable(f"buckthorn: {path}: {note}"), file=sys.stderr)
+                    results += _check_lockfile(
+                        path,
+                        args.cache_dir,
+                        args.all_files,
+                        known_malware=unheld if npm else held,
+                        held=bool(hold),
+                    )
         elif args.command == "diff":
             results = [_diff(args.old, args.new, args.cache_dir)]
         elif args.command == "env":
@@ -126,8 +301,12 @@ def main(argv: list[str] | None = None) -> int:
             results = [_hf(spec) for spec in args.repo]
         else:
             results = [scan_file(path) for path in artifacts(args.target)]
-    except InputError as exc:
-        print(f"buckthorn: {exc}", file=sys.stderr)
+    except (InputError, osv.SnapshotError) as exc:
+        print(_printable(f"buckthorn: {exc}"), file=sys.stderr)
+        osv_state = getattr(args, "osv_state", None)
+        if isinstance(exc, osv.SnapshotError) and osv_state and args.format == "json":
+            error = {"schema_version": 1, "tool": "buckthorn", "version": version("buckthorn")}
+            print(json.dumps(error | {"error": str(exc), "osv": osv_state.to_json()}, indent=2))
         return 2
     if args.receipt:
         try:
@@ -164,9 +343,131 @@ def main(argv: list[str] | None = None) -> int:
     return _report(results, args)
 
 
-def json_report(results: list[Result]) -> dict:
-    """The --format json report; the MCP tools return the same."""
-    return {
+def _guard(args: argparse.Namespace) -> int:
+    from buckthorn import guard  # guard builds on this module's readers
+
+    as_json = args.json or args.format == "json"
+    osv_state = None
+    try:
+        mode = guard.resolve_mode(args.mode)
+        allowlist = _load_allowlist(args.allowlist) if args.allowlist else []
+        osv_state = _osv_state(args.osv)
+        with osv_state:
+            report = guard.run(
+                args.target,
+                mode=mode,
+                allow_not_verified=args.allow_not_verified,
+                allowlist=allowlist,
+                cache_dir=args.cache_dir,
+                verbose=args.verbose,
+                resolve_unpinned=args.resolve_unpinned,
+                write_allowlist=args.write_allowlist,
+                max_extra_deps=args.max_extra_deps,
+                osv_state=osv_state,
+                min_age=_min_age(args.min_age),
+            )
+    # An unreadable file, a bad --cache-dir, an OSV snapshot in use that cannot be
+    # consulted or that fails mid-query.
+    except (InputError, OSError, ValueError, osv.SnapshotError) as exc:
+        print(_printable(f"buckthorn: {exc}"), file=sys.stderr)
+        if as_json:
+            error = {"schema_version": guard.SCHEMA_VERSION, "error": str(exc)}
+            if isinstance(exc, guard.TooMany):
+                error["too_many"] = True
+            print(json.dumps(error | ({"osv": osv_state.to_json()} if osv_state else {})))
+        return 2
+    if report["osv"]["message"] and not as_json:  # on stderr: stdout stays empty on allow
+        print(_printable(f"buckthorn: {report['osv']['message']}"), file=sys.stderr)
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        for line in guard.text_lines(report, args.verbose):
+            print(line)
+    return guard.EXIT_CODES[report["decision"]]
+
+
+def _osv_state(flag: bool | None) -> osv.State:
+    try:
+        return osv.consult(flag)
+    except ValueError as exc:  # a bad BUCKTHORN_OSV or BUCKTHORN_OSV_STALE_DAYS
+        raise InputError(str(exc)) from exc
+
+
+def _known_malware(
+    state: osv.State, allow: list[dict[str, str]], hold: lock.KnownMalware | None = None
+) -> lock.KnownMalware:
+    """state.lookup, then the release-age hold if there is one, with each finding an
+    allowlist entry covers marked "allowlisted", so that package is fetched and
+    scanned like any other (the allowlist then moves it aside)."""
+
+    def mark(found: list[Finding]) -> list[Finding]:
+        for finding in found:
+            if any(_osv_allows(finding, e) for e in allow):
+                finding.metadata["allowlisted"] = True
+        return found
+
+    def lookup(ecosystem: str, name: str, version: str) -> list[Finding]:
+        found = mark(state.lookup(ecosystem, name, version))
+        # Known malware is not asked about further. Allowlisted known malware is: an
+        # entry for the OSV hit does not cover the hold.
+        if hold and not lock.stops_download(found):
+            found = found + mark(hold(ecosystem, name, version))
+        return found
+
+    return lookup
+
+
+def _osv_allows(finding: Finding, entry: dict[str, str]) -> bool:
+    """Whether an allowlist entry covers a known-malware hit or a release-age hold:
+    the exact package and version it was looked up for (its metadata), whatever
+    result carries it. An entry with no version never covers one."""
+    meta = finding.metadata
+    ecosystem, name, release = meta.get("ecosystem"), meta.get("name"), meta.get("version")
+    if not (ecosystem in osv.ECOSYSTEMS and isinstance(name, str) and isinstance(release, str)):
+        return False
+    return (
+        entry["rule"] == finding.rule_id
+        and finding.rule_id in (osv.RULE, lock.AGE_RULE)
+        and bool(name and release)
+        and osv.normalize(ecosystem, entry["package"]) == osv.normalize(ecosystem, name)
+        and entry.get("version") == release
+        and fnmatch.fnmatchcase(finding.file_path, entry.get("file", "*"))
+    )
+
+
+def _osv(args: argparse.Namespace) -> int:
+    directory = args.dir or osv.default_dir()
+    if args.osv_command == "status":
+        code, lines = osv.status_lines(directory)
+        for line in lines:
+            print(_printable(line))
+        return code
+    from_files: dict[str, Path] = {}
+    for value in args.from_file:
+        ecosystem, sep, path = value.partition("=")
+        if not sep or ecosystem.lower() not in osv.ECOSYSTEMS or not path:
+            message = f"--from-file {value}: give ECOSYSTEM=PATH, with ECOSYSTEM pypi or npm"
+            print(f"buckthorn: {message}", file=sys.stderr)
+            return 2
+        if not Path(path).is_file():
+            print(f"buckthorn: --from-file {value}: no such file", file=sys.stderr)
+            return 2
+        from_files[ecosystem.lower()] = Path(path)
+    ecosystems = args.ecosystem or ([] if from_files else sorted(osv.ECOSYSTEMS))
+    try:
+        meta = osv.refresh(directory, ecosystems, from_files)
+    except (osv.SnapshotError, OSError) as exc:
+        print(_printable(f"buckthorn: {exc}"), file=sys.stderr)
+        return 2
+    print(f"OSV snapshot written to {_printable(str(directory / osv.DB_NAME))}")
+    for ecosystem, info in sorted(meta["ecosystems"].items()):
+        print(_printable(osv.describe(ecosystem, info)))
+    return 0
+
+
+def json_report(results: list[Result], osv_state: osv.State | None = None) -> dict:
+    """The --format json report; the MCP tools return the same. check adds osv_state."""
+    report = {
         "schema_version": 1,  # raised when a key changes meaning or goes away
         "tool": "buckthorn",
         "version": version("buckthorn"),
@@ -182,6 +483,9 @@ def json_report(results: list[Result]) -> dict:
             for r in results
         ],
     }
+    if osv_state is not None:
+        report["osv"] = osv_state.to_json()
+    return report
 
 
 RECEIPT_PREDICATE = "https://hedgerow.dev/buckthorn/scan-receipt/v1"
@@ -236,7 +540,7 @@ def _load_allowlist(path: Path) -> list[dict[str, str]]:
     """Entries of {"allow": [...]}: rule and package required, file and version optional,
     and a reason always. Coverage gaps cannot be allowed: they mean nothing was read."""
     try:
-        entries = json.loads(path.read_text(encoding="utf-8"))["allow"]
+        entries = json.loads(lock.read_lockfile_text(path))["allow"]
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise InputError(f"allowlist {path}: {exc}") from exc
     if not isinstance(entries, list):
@@ -294,6 +598,10 @@ def _baseline(results: list[Result]) -> list[dict[str, str]]:
         for finding in result.findings:
             if finding.severity == Severity.INFO or finding.rule_id in COVERAGE_RULE_IDS:
                 continue
+            if finding.rule_id in (osv.RULE, lock.AGE_RULE):
+                # Known malware, and a release too new to have been fetched, are never
+                # accepted in bulk: write that entry by hand.
+                continue
             if "@" in result.path and "@" in finding.file_path:
                 continue  # code fetched from another repo's main branch is never allowed
             entry = {"rule": finding.rule_id, "package": package}
@@ -311,6 +619,13 @@ def _apply_allowlist(results: list[Result], entries: list[dict[str, str]]) -> No
         package, release = _package_of(result)
         kept = []
         for finding in result.findings:
+            if finding.rule_id in (osv.RULE, lock.AGE_RULE):  # on the hit itself, not this result
+                reason = next((e["reason"] for e in entries if _osv_allows(finding, e)), None)
+                if reason is None:
+                    kept.append(finding)
+                else:
+                    result.allowed.append((finding, reason))
+                continue
             file = _allow_file(finding, release)
             reason = next(
                 (
@@ -387,27 +702,94 @@ def _resolve(arg: str, cache_dir: Path | None) -> tuple[Result, str]:
         raise InputError(f"{arg}: {exc}") from exc
 
 
-def _check_lockfile(path: Path, cache_dir: Path | None, all_files: bool) -> list[Result]:
+def _check_lockfile(
+    path: Path,
+    cache_dir: Path | None,
+    all_files: bool,
+    show_progress: bool = True,
+    known_malware: lock.KnownMalware | None = None,
+    held: bool = False,
+) -> list[Result]:
+    """show_progress=False keeps each download's name off stderr (guard is quiet on allow).
+    known_malware is asked about each lockfile pin before it is fetched (not MCP configs).
+    held: a release-age hold is on, which an MCP config does not get: say so."""
     if not path.is_file():
         raise InputError(f"{path}: no such file")
 
     def progress(name: str) -> None:
-        print(_printable(name), file=sys.stderr)  # MCP config keys are not checked names
+        if show_progress:
+            print(_printable(name), file=sys.stderr)  # MCP config keys are not checked names
 
     try:
         # A lockfile by name is never read as an MCP config: an "mcpServers" key
         # added to one must not turn it into an empty config that passes.
         is_lock = path.name in lock.NPM_LOCKFILES + lock.NUGET_LOCKFILES
-        servers = None if is_lock else mcp_config.servers(path.read_text(encoding="utf-8"))
+        servers = None if is_lock else mcp_config.servers(lock.read_lockfile_text(path))
         if servers is not None:
+            if held:
+                note = "the release-age hold is not applied to MCP configs"
+                print(_printable(f"buckthorn: {path}: {note}"), file=sys.stderr)
             results = mcp_config.check(servers, cache_dir=cache_dir, progress=progress)
         else:
-            results = lock.check(path, cache_dir=cache_dir, all_files=all_files, progress=progress)
-    except (ValueError, UnicodeDecodeError) as exc:  # unknown name, or TOML that will not parse
+            results = lock.check(
+                path,
+                cache_dir=cache_dir,
+                all_files=all_files,
+                progress=progress,
+                known_malware=known_malware,
+            )
+    except (ValueError, OSError) as exc:  # unknown name, TOML that will not parse, unreadable
         raise InputError(f"{path}: {exc}") from exc
     for result in results:
         result.source = str(path)
     return results
+
+
+def _add_min_age_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--min-age",
+        metavar="AGE",
+        help=f"hold back a PyPI or npm release younger than AGE (90m, 48h, 7d): it is "
+        f"flagged and not fetched (default: ${lock.MIN_AGE_ENV}, else no hold; 0 for none)",
+    )
+
+
+def _min_age(given: str | None) -> tuple[float, str]:
+    """The release-age hold from --min-age, else BUCKTHORN_MIN_AGE: (seconds, as
+    given). (0.0, "") for none."""
+    source = "--min-age" if given is not None else lock.MIN_AGE_ENV
+    text = (given if given is not None else os.environ.get(lock.MIN_AGE_ENV, "")).strip()
+    if not text:
+        return 0.0, ""
+    try:
+        return lock.parse_min_age(text), text
+    except ValueError as exc:
+        raise InputError(f"{source}: {exc}") from exc
+
+
+def _hold(given: str | None) -> lock.KnownMalware | None:
+    seconds, shown = _min_age(given)
+    return lock.release_age_hold(seconds, shown) if seconds else None
+
+
+def _add_osv_arguments(parser: argparse.ArgumentParser) -> None:
+    """--osv / --no-osv; neither leaves it to BUCKTHORN_OSV, else to whether a snapshot exists."""
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--osv",
+        dest="osv",
+        action="store_const",
+        const=True,
+        help=f"look each package up in the OSV known-malware snapshot (default: ${osv.ENABLE_ENV}, "
+        "else on when `buckthorn osv refresh` has made one). Never reaches the network",
+    )
+    group.add_argument(
+        "--no-osv",
+        dest="osv",
+        action="store_const",
+        const=False,
+        help="do not look packages up in the OSV snapshot",
+    )
 
 
 def _add_report_arguments(parser: argparse.ArgumentParser) -> None:
@@ -467,11 +849,13 @@ def artifacts(targets: list[Path]) -> list[Path]:
 def scan_file(path: Path) -> Result:
     if path.is_dir():
         return hf.scan_folder(path)
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            digest.update(chunk)
-    return Result(str(path), digest.hexdigest(), scan_artifact(path))
+    # Read once, capped: the bytes hashed are the bytes scanned.
+    try:
+        data = lock._read_capped(path, lock.MAX_DOWNLOAD_BYTES)
+    except (OSError, ValueError) as exc:
+        gap = Finding("BKT-SKIP-001", f"could not read: {exc}", Severity.INFO, str(path))
+        return Result(str(path), "", [gap])
+    return Result(str(path), hashlib.sha256(data).hexdigest(), scan_artifact(path, data))
 
 
 def _overall(results: list[Result]) -> str:
@@ -495,10 +879,14 @@ def _report(results: list[Result], args: argparse.Namespace, to_file: bool = Fal
             return 2
         print(f"{overall}: report written to {args.output}")
         return code
+    osv_state = getattr(args, "osv_state", None)  # check only
+    notice = osv_state.message if osv_state else None
     if args.format == "sarif":
         print(json.dumps(_sarif(results, args), indent=2))
+        if notice:
+            print(_printable(f"buckthorn: {notice}"), file=sys.stderr)
     elif args.format == "json":
-        print(json.dumps(json_report(results), indent=2))
+        print(json.dumps(json_report(results, osv_state), indent=2))
     else:
         hidden = 0
         for r in results:
@@ -537,6 +925,8 @@ def _report(results: list[Result], args: argparse.Namespace, to_file: bool = Fal
         allowed = sum(len(r.allowed) for r in results)
         if allowed:
             print(f"{allowed} finding{'s' if allowed > 1 else ''} allowed by the allowlist")
+        if notice:
+            print(_printable(notice))
     if overall == "flagged" or (overall == "not_verified" and not args.allow_not_verified):
         return 1
     return 0

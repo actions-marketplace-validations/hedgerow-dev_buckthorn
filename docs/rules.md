@@ -400,9 +400,56 @@ nuget.org serves now is scanned, with a `BKT-LOCK-004` note.
 | Rule | Severity | Meaning |
 |---|---|---|
 | BKT-LOCK-001 | high | The downloaded file's hash (sha256, or sha512 for npm, or NuGet's content hash) is not the one the lockfile pins. The file is not scanned. |
-| BKT-LOCK-002 | info (coverage) | A pin could not be checked: not pinned with `==` and a hash, from another index or a git or local source, not found on PyPI, not fetched, or a file name that is not a plain wheel or sdist name. For npm: a `resolved` URL off registry.npmjs.org (git, local, another registry), no sha512 `integrity`, or a lockfile version 1. For NuGet: no sha512 `contentHash`, an id or version that is not plain and exact, not found on nuget.org, a signed package NuGet would refuse, or a file that is not a `packages.lock.json` of version 1 to 3 or a `packages.config` that parses. |
+| BKT-LOCK-002 | info (coverage) | A pin could not be checked: not pinned with `==` and a hash, from another index or a git or local source, not found on PyPI, not fetched, or a file name that is not a plain wheel or sdist name. For npm: a `resolved` URL off registry.npmjs.org (git, local, another registry), no sha512 `integrity`, or a lockfile version 1. For NuGet: no sha512 `contentHash`, an id or version that is not plain and exact, not found on nuget.org, a signed package NuGet would refuse, or a file that is not a `packages.lock.json` of version 1 to 3 or a `packages.config` that parses. For any ecosystem: a download cache entry (the file or its hash folder) that is a symlink or a Windows junction. |
 | BKT-LOCK-003 | info | No file of a pin installs on this machine (a Windows-only wheel on macOS, or an npm package for another `os` or `cpu`), so none was checked. `--all-files` checks them all. |
 | BKT-LOCK-004 | info | A `packages.config` package: nothing pins its bytes, so what nuget.org serves now was scanned. |
+| BKT-LOCK-005 | medium | With a release-age hold (`--min-age 7d` on `guard` or `check`, or `BUCKTHORN_MIN_AGE`), a PyPI release, or an npm release given to `guard`, published less than that long ago, by the registry's own time (PyPI's newest file upload, npm's `time` entry). It is not fetched. A release whose time cannot be read is `BKT-LOCK-002`. Only an allowlist entry naming that exact version lets it be fetched and scanned. |
+
+## Known malware (OSV snapshot)
+
+Optional. Only when `buckthorn osv refresh` has built a snapshot of OSV's
+malicious-package advisories (ids starting with `MAL-`), or `--osv` asks for
+it. `guard` looks up each `name==version` (or `===`) it is given, and `check`
+each pin in a requirements file, `uv.lock`, `poetry.lock`,
+`package-lock.json` or `npm-shrinkwrap.json`, before anything is downloaded.
+Every name a pin goes by is looked up: the lockfile's, an npm package's
+folder name, and the name and version in the file name or tarball URL that
+would be downloaded. If the file name and the lockfile disagree, the file is
+not downloaded (`BKT-LOCK-002`). A hit is reported under the name it was for.
+An sdist file name is looked up under every split of its stem whose right
+side is a valid PEP 440 version (`demo-lib-2-1.tar.gz` is `demo-lib-2` 1 and
+`demo-lib` 2.post1), and once fetched its `PKG-INFO` must name the pin's
+release, else `BKT-LOCK-002`. Bundled npm packages are looked up by the name
+and version in the `package.json` their parent's hash-checked tarball ships;
+one that is missing, unreadable or not the lockfile entry's is `BKT-LOCK-002`.
+A pin from a mirror or another index is
+looked up too, since it keeps the registry's names. One from git, a path or
+a URL is not: its name is not the registry's. If an allowlist entry overrides
+a hit and no file of the package is then scanned (none installs on this
+machine, or the pin lists none), it is `not_verified`, never `clean`. PyPI names are compared as
+PEP 503 normalizes them, npm names as written, scope included. An allowlist
+entry is matched against the package and version the advisory hit, never
+the name of the result it is reported in.
+
+Once the snapshot is in use (asked for, or a snapshot file is there), one
+that is missing or cannot be read (damaged, a symlink, a hash mismatch, a
+schema that is not the one Buckthorn writes), or that has no data for an
+ecosystem a target needs, is an error for the whole run: exit 2, saying why,
+before anything is read or downloaded. `--allow-not-verified` and warn mode
+do not change it.
+
+A version matches an advisory when it is in its `versions` list, or inside an
+`ECOSYSTEM` or `SEMVER` range (`introduced`, `fixed`, `last_affected`). An
+advisory with neither names every version. Events at one version are taken
+in the order `fixed`, `introduced`, `last_affected`, whatever order the
+advisory lists them in. A range that cannot be evaluated (another range
+type, a version that does not parse, `versions` or `ranges` that are not
+lists) counts as a match, and the message says so. Withdrawn advisories and every non-`MAL-` advisory are
+left out: this is not a vulnerability lookup.
+
+| Rule | Severity | Meaning |
+|---|---|---|
+| BKT-OSV-001 | critical | The package and version are in an OSV malicious-package advisory, named in the message. It is not downloaded or scanned, and `guard` blocks it in warn mode too. Only an allowlist entry with this rule, the package and its `version` overrides it; the package is then fetched and scanned as usual. `--write-allowlist` never writes one. |
 
 ## MCP configs
 
@@ -925,6 +972,11 @@ npm (`BKT-NPM-HIDE-*`, `BKT-EXFIL-*`).
 | BKT-VSX-HIDE-001 | high | A file that runs holds 16 or more characters in a row that no editor shows: variation selectors, tag characters, zero-width marks. GlassWorm hid its payload this way. An emoji uses one or two. |
 | BKT-VSX-HIDE-002 | medium | A JavaScript file anywhere in the extension is `javascript-obfuscator` output: 10 or more distinct names of the form `_0x` and 4 to 6 hex digits, which no minifier writes. Any file counts, since a command or a view can run it. |
 | BKT-VSX-RUN-001 | medium | An extension that otherwise only contributes themes, icons, grammars, languages or snippets ships a script a shell runs (`.bat`, `.cmd`, `.ps1`, `.vbs`, `.sh`) and its JavaScript names that file, so it can run it. A theme needs no script. Info for any other extension: language tools run their own scripts. The script itself is not read. |
+| BKT-VSX-NET-001 | medium | A JavaScript file anywhere in the extension names a URL at a public IP address. Loopback, private and link-local addresses do not count, nor the public DNS resolvers code uses to test a connection (`1.1.1.1`, `8.8.8.8` and the like). |
+| BKT-VSX-NET-002 | medium | A JavaScript file anywhere in the extension names a file-drop, paste or tunnel host: catbox.moe, pastebin.com, paste.ee, hastebin.com, transfer.sh, 0x0.st, temp.sh, gofile.io, file.io, bashupload.com, ngrok, webhook.site, pipedream.net, requestbin.net. |
+| BKT-VSX-NAME-001 | medium | The extension's display name, in lower case and letters and digits only, is a popular extension's from another publisher. Popular: the top 1,000 VS Code Marketplace extensions by installs, shipped in `buckthorn/vsx_popular.py`. A popular publisher's own extensions do not count, nor a name under 4 letters. |
+| BKT-VSX-NAME-002 | medium | The publisher is one letter (two, for a name of 7 or more) from a popular publisher, a swap of two letters counting as one. Names under 5 letters are not compared. |
+| BKT-VSX-NAME-003 | high | The display name or name holds characters no editor shows (zero-width marks, a soft hyphen), as impostors use to pass a name check. |
 | BKT-VSX-DEPS-001 | info | `extensionDependencies` or `extensionPack` names other extensions VS Code installs with this one. They are not read here. |
 
 Coverage: an entry that names `activate` but gives no function the reader

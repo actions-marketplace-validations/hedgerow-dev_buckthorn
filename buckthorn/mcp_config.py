@@ -19,10 +19,10 @@ that parsed as one. Option values, environment values, URLs and paths are not.
 
 from __future__ import annotations
 
+import datetime
 import json
 import re
 import shlex
-import sys
 import tempfile
 import urllib.parse
 from collections.abc import Callable
@@ -32,7 +32,7 @@ from pathlib import Path
 
 from packaging.markers import UndefinedComparison, UndefinedEnvironmentName, default_environment
 from packaging.requirements import InvalidRequirement, Requirement
-from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
@@ -499,14 +499,17 @@ def _scan(
     return result
 
 
-def _newest(requirement: Requirement, fetch: lock.Fetch) -> str:
+def _newest(requirement: Requirement, fetch: lock.Fetch, older_than: float | None = None) -> str:
     """The newest release on PyPI the spec allows: not yanked, not a pre-release
-    unless only pre-releases match, as uv and pip choose."""
+    unless only pre-releases match, as uv and pip choose. With older_than (a Unix
+    time), only releases whose first file was uploaded by then: the release-age hold."""
     raw = fetch(_index_url(requirement.name), lock.MAX_INDEX_BYTES)
     try:
         releases = json.loads(raw)["releases"]
         versions = {}
         for text, files in releases.items():
+            if older_than is not None and not _uploaded_by(files, older_than):
+                continue
             if isinstance(files, list) and _installable(files):
                 try:
                     versions[Version(text)] = text
@@ -516,8 +519,25 @@ def _newest(requirement: Requirement, fetch: lock.Fetch) -> str:
         raise lock.FetchError(f"unexpected index response: {exc}") from exc
     best = max(requirement.specifier.filter(versions), default=None)
     if best is None:
-        raise lock.FetchError("no release on PyPI matches")
+        held = " and is older than the release-age hold" if older_than is not None else ""
+        raise lock.FetchError(f"no release on PyPI matches{held}")
     return versions[best]
+
+
+def _uploaded_by(files: object, cutoff: float) -> bool:
+    """Whether a release's newest file was uploaded by cutoff (a Unix time). A
+    release with no readable upload time is not."""
+    times = []
+    for entry in files if isinstance(files, list) else []:
+        stamp = entry.get("upload_time_iso_8601") if isinstance(entry, dict) else None
+        if isinstance(stamp, str):
+            try:
+                when = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if when.tzinfo is not None:
+                times.append(when.timestamp())
+    return bool(times) and max(times) <= cutoff
 
 
 class _SkipVersion(Exception):
@@ -558,9 +578,14 @@ class _Resolver:
     gap, rather than replaced with an older release that happens to say more.
     """
 
-    def __init__(self, fetch: lock.Fetch, cache: Path) -> None:
+    def __init__(
+        self, fetch: lock.Fetch, cache: Path, match_python: bool = False, skip_yanked: bool = False
+    ) -> None:
         self.fetch = fetch
         self.cache = cache
+        # How a file is picked when metadata is read from an artifact (lock.scan_release).
+        self.match_python = match_python
+        self.skip_yanked = skip_yanked
         self.projects: dict[str, dict] = {}
         self.dep_cache: dict[tuple[str, str], tuple[list[str] | None, str | None]] = {}
         self.scans: dict[tuple[str, str], Result] = {}
@@ -775,16 +800,20 @@ class _Resolver:
         self, name: str, version: str
     ) -> tuple[list[str] | None, str | None]:
         try:
-            result = lock.scan_release(name, version, fetch=self.fetch, cache_dir=self.cache)
+            result, data = lock._scan_release(
+                name,
+                version,
+                self.fetch,
+                self.cache,
+                skip_yanked=self.skip_yanked,
+                match_python=self.match_python,
+            )
         except lock.FetchError as exc:
             raise _SkipVersion(str(exc)) from exc
         self.scans[(canonicalize_name(name), version)] = result
-        if any(f.rule_id in _UNREADABLE for f in result.findings) or not result.sha256:
+        if any(f.rule_id in _UNREADABLE for f in result.findings) or data is None:
             return None, "its files could not be read"
-        path = self.cache / result.sha256 / result.path
-        if not path.is_file():
-            return None, "its files could not be read"
-        return _read_static_requires(path)
+        return _read_static_requires(Path(result.path), data)
 
     def _save(self) -> tuple:
         return (
@@ -836,7 +865,7 @@ def _installable(files: list) -> bool:
     for entry in files:
         if not isinstance(entry, dict) or entry.get("yanked"):
             continue
-        if not _python_allows(entry.get("requires_python")):
+        if not lock._python_allows(entry.get("requires_python")):
             continue
         filename = str(entry.get("filename") or "")
         digests = entry.get("digests") if isinstance(entry.get("digests"), dict) else {}
@@ -851,17 +880,6 @@ def _installable(files: list) -> bool:
             continue
         usable.append((filename, sha, url))
     return bool(lock._installable_here(usable))
-
-
-def _python_allows(requires: object) -> bool:
-    if not isinstance(requires, str) or not requires.strip():
-        return True
-    try:
-        spec = SpecifierSet(requires)
-    except InvalidSpecifier:
-        return True
-    version = Version(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")
-    return spec.contains(version, prereleases=True)
 
 
 def _requires_from_index(document: dict) -> list[str] | object:
@@ -881,13 +899,14 @@ def _requires_from_index(document: dict) -> list[str] | object:
     return raw
 
 
-def _read_static_requires(path: Path) -> tuple[list[str] | None, str | None]:
-    """Requires-Dist from a hash-checked wheel or sdist, without building it.
+def _read_static_requires(path: Path, archive: bytes) -> tuple[list[str] | None, str | None]:
+    """Requires-Dist from a hash-checked wheel or sdist (archive, named path),
+    without building it.
 
     A wheel with no Requires-Dist depends on nothing: wheel metadata is static.
     An sdist that omits it, or marks it dynamic, is not known from here.
     """
-    members, _findings = read_archive(path)
+    members, _findings = read_archive(path, archive)
     wheel = path.name.lower().endswith(".whl")
     if wheel:
         found = [
@@ -897,9 +916,7 @@ def _read_static_requires(path: Path) -> tuple[list[str] | None, str | None]:
         ]
     else:
         found = [
-            data
-            for name, data in members
-            if name.count("/") == 1 and name.endswith("/PKG-INFO")
+            data for name, data in members if name.count("/") == 1 and name.endswith("/PKG-INFO")
         ]
     if len(found) != 1:
         if wheel:
