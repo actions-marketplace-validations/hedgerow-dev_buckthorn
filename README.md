@@ -2,20 +2,31 @@
 
 # Buckthorn
 
-Buckthorn stops malicious packages before they install. It reads the package
-first. Nothing is installed, imported or run.
+**Check a Python, npm or NuGet package for malicious code before you install it.**
 
-## Stop a bad npm or pip install
+Buckthorn is an open-source (MIT) static checker. It reads the wheel, sdist, npm tarball or .nupkg and tells you whether installing it, starting Python, importing it or building with it would run code.
+Nothing is installed, imported or run. The Python checks are the measured ones. npm and NuGet checks are in preview.
 
-You need Python 3.11 or newer. Install Buckthorn with pipx so the
-`buckthorn` command is on your `PATH` (a normal pip install is fine too;
-`pip install --user` is not):
+## Quick start
+
+Needs Python 3.11 or newer. pipx puts the `buckthorn` command on your `PATH`.
 
 ```bash
 pipx install buckthorn==0.5.0
+
+# Check a package without installing it
+buckthorn guard demo-lib==1.0             # PyPI
+buckthorn guard npm:demo-lib@1.0.0        # npm is preview
+
+# Check every pin in a lockfile
+buckthorn check package-lock.json         # or npm-shrinkwrap.json, uv.lock, poetry.lock
 ```
 
-You can also run one-off commands without installing, with
+`guard` blocks by default. Exit 0 means allow, 1 means block, 2 means an input error.
+
+## Stop a bad npm or pip install
+
+You can run one-off commands without installing, with
 `uvx buckthorn@0.5.0 …`.
 
 In a Claude Code project, turn the hook on:
@@ -55,13 +66,6 @@ will block every Bash command until you do.
 ## Everyday commands
 
 ```bash
-# Check a package without installing it
-buckthorn guard npm:demo-lib@1.0.0        # npm is preview
-buckthorn guard demo-lib==1.0             # PyPI
-
-# Check every pin in a lockfile
-buckthorn check package-lock.json         # or npm-shrinkwrap.json, uv.lock, poetry.lock
-
 # If you reviewed a finding and accept that exact version
 buckthorn guard npm:demo-lib@1.0.0 --write-allowlist buckthorn-allow.json
 # If that file already exists, also pass --allowlist buckthorn-allow.json
@@ -70,9 +74,6 @@ buckthorn guard npm:demo-lib@1.0.0 --write-allowlist buckthorn-allow.json
 buckthorn osv refresh
 buckthorn osv status
 ```
-
-`guard` blocks by default. Exit 0 means allow, 1 means block, 2 means an
-input error.
 
 ## In GitHub Actions
 
