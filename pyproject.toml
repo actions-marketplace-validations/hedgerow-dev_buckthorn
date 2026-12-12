@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "buckthorn"
 version = "0.5.0"
-description = "Static checks for open-source Python and npm packages: finds install-time, start-up and import-time code before you install."
+description = "Check Python, npm and NuGet packages for malicious install, start-up and import code before you install."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -14,10 +14,13 @@ authors = [{ name = "Hedgerow", email = "hello@hedgerow.dev" }]
 keywords = [
     "security",
     "supply-chain",
+    "supply-chain-security",
     "static-analysis",
     "malware",
+    "malicious-packages",
     "pypi",
     "npm",
+    "nuget",
     "mcp",
     "lockfile",
     "sarif",
